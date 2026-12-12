@@ -1,0 +1,74 @@
+name: Ayub Games iOS archive
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: ios-device
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'prgrmr25/ayubgames-ios-builds' && github.actor_id == '11998366' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - name: Compile and verify unsigned Unity device archive
+        env:
+          SESSION_INPUT: ${{ secrets.IOS_DEVICE_SESSION }}
+        shell: bash
+        run: |
+          set -eu
+          umask 077
+          node <<'NODE'
+          const fs = require('node:fs'), crypto = require('node:crypto');
+          const {spawnSync} = require('node:child_process');
+          const {pipeline} = require('node:stream/promises');
+          const {RUNNER_TEMP:root, HOME, PATH, TMPDIR, GITHUB_SHA} = process.env;
+          const env={HOME,PATH,TMPDIR,LANG:'en_US.UTF-8',GITHUB_SHA,RUNNER_TEMP:root,GITHUB_WORKSPACE:root};
+          process.chdir(root);
+          let phase='input';
+          function check(ok){ if(!ok) throw Error('verification failed'); }
+          async function run(){
+            const input=JSON.parse(process.env.SESSION_INPUT);
+            delete process.env.SESSION_INPUT;
+            const url = new URL(input.url);
+            check(url.protocol==='https:' && url.hostname==='release-assets.githubusercontent.com');
+            check(input.revision===GITHUB_SHA && Date.now()<input.expiry);
+            const res=await fetch(url, {redirect:'error'});
+            check(res.ok);
+            const key = Buffer.from(input.key,'hex');
+            const decrypt = crypto.createDecipheriv('aes-256-gcm',key,Buffer.from(input.iv,'hex'));
+            decrypt.setAuthTag(Buffer.from(input.tag,'hex'));
+            await pipeline(res.body, decrypt, fs.createWriteStream('payload.tar',{flags:'wx',mode:0o600}));
+            phase='unpack';
+            function invoke(exe,args,log){
+              let out=fs.openSync(log,'a',0o600);
+              const p=spawnSync(exe,args,{env,stdio:['ignore',out,out]});
+              fs.closeSync(out);
+              return p.status===0;
+            }
+            check(invoke('/usr/bin/tar',['-xf','payload.tar'],'detail.log'));
+            fs.unlinkSync('payload.tar');
+            phase='archive';
+            const ok=invoke('/bin/bash',['device.sh'],'detail.log');
+            phase='seal';
+            const contents=['detail.log'];
+            if(ok) contents.push('result');
+            check(invoke('/usr/bin/tar',['-cf','response.tar',...contents],'pack.log'));
+            const nonce=crypto.randomBytes(12);
+            const encrypt=crypto.createCipheriv('aes-256-gcm', Buffer.from(input.returnKey,'hex'),nonce);
+            fs.writeFileSync('sealed.bin',nonce,{flag:'wx',mode:0o600});
+            await pipeline(fs.createReadStream('response.tar'),encrypt,fs.createWriteStream('sealed.bin',{flags:'a'}));
+            fs.appendFileSync('sealed.bin',encrypt.getAuthTag());
+            if(!ok){phase='compile';check(false);}
+          }
+          run().catch(()=>{console.error('Archive check failed during '+phase);process.exitCode=1});
+          NODE
+      - name: Return encrypted result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sealed-result
+          path: ${{ runner.temp }}/sealed.bin
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: ignore
